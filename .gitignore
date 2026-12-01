@@ -1,0 +1,19 @@
+# Секреты и локальные данные — в git не попадают.
+.env
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# Служебные папки разработки
+_deps/
+_scratch/
+.build-tmp/
