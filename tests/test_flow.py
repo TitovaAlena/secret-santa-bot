@@ -13,7 +13,7 @@ from pathlib import Path
 from fake_telegram import BOT_USERNAME, BotHarness
 from santa import keyboards, texts
 from santa.config import Config
-from santa.db import Database
+from santa.db import Database, Participant, Room
 
 ORGANIZER = 100_001
 ALICE, BOB, CAROL = 200_001, 200_002, 200_003
@@ -163,7 +163,8 @@ async def _reply_conversation(tmp_path: Path) -> None:
         target = await db.get_target(room.id, alice.id)
         assert target is not None
 
-        # Санта → подопечный. У получателя должна быть кнопка «Ответить Санте».
+        # Санта → подопечный. У получателя должна быть кнопка «Ответить Санте»,
+        # и она несёт комнату, чтобы ответ вернулся в ту же игру.
         await harness.send(ALICE, keyboards.BTN_WRITE)
         await harness.send(ALICE, "Какой подарок тебе приятнее?")
         await harness.click(ALICE, keyboards.CB_SEND_CONFIRM)
@@ -175,10 +176,12 @@ async def _reply_conversation(tmp_path: Path) -> None:
         ]
         assert to_target, "сообщение должно уйти подопечному"
         buttons = to_target[-1].reply_markup.inline_keyboard
-        assert buttons[0][0].callback_data == keyboards.CB_REPLY_SANTA
+        assert buttons[0][0].callback_data == (
+            f"{keyboards.CB_REPLY_SANTA_PREFIX}{room.id}"
+        )
 
         # Подопечный отвечает Санте.
-        await harness.click(target.tg_id, keyboards.CB_REPLY_SANTA)
+        await harness.click(target.tg_id, buttons[0][0].callback_data)
         await harness.send(target.tg_id, "Люблю настолки!")
         await harness.click(target.tg_id, keyboards.CB_SEND_CONFIRM)
 
@@ -190,13 +193,13 @@ async def _reply_conversation(tmp_path: Path) -> None:
         assert to_santa, "ответ должен дойти до Санты"
         assert "Люблю настолки" in (to_santa[-1].text or "")
         assert to_santa[-1].reply_markup.inline_keyboard[0][0].callback_data == (
-            keyboards.CB_REPLY_TARGET
+            f"{keyboards.CB_REPLY_TARGET_PREFIX}{room.id}"
         )
         # Санта по-прежнему анонимен: своего имени он не писал.
         assert NAMES[ALICE] not in (to_santa[-1].text or "")
 
         # Санта пишет ещё раз — снова анонимно.
-        await harness.click(ALICE, keyboards.CB_REPLY_TARGET)
+        await harness.click(ALICE, f"{keyboards.CB_REPLY_TARGET_PREFIX}{room.id}")
         await harness.send(ALICE, "Отлично, тогда будет игра!")
         await harness.click(ALICE, keyboards.CB_SEND_CONFIRM)
 
@@ -469,5 +472,106 @@ async def _organizer_plays(tmp_path: Path) -> None:
         assert updated is not None
         assert "бюджет 1000" in updated.welcome_text
         assert "Приветствие обновлено" in harness.outbox(ORGANIZER)
+    finally:
+        await db.close()
+
+
+def test_join_by_room_code_text(tmp_path: Path) -> None:
+    """Код комнаты можно просто прислать текстом — это обещают тексты бота."""
+    asyncio.run(_join_by_room_code_text(tmp_path))
+
+
+async def _join_by_room_code_text(tmp_path: Path) -> None:
+    db, harness = await _make_harness(tmp_path)
+    try:
+        await harness.send(ORGANIZER, "/start")
+        room = (await db.list_rooms_by_organizer(ORGANIZER))[0]
+
+        # Люди копируют код как удобно: мелкими буквами и с пробелами.
+        await harness.send(ALICE, f"  {room.code.lower()}  ")
+        assert "Как вас зовут" in harness.last(ALICE), "код текстом должен открыть анкету"
+
+        await harness.send(ALICE, NAMES[ALICE])
+        await harness.click(ALICE, f"{keyboards.CB_SERVICE_PREFIX}ozon")
+        await harness.send(ALICE, ADDRESS)
+        await harness.click(ALICE, keyboards.CB_WISHES_SKIP)
+        await harness.click(ALICE, keyboards.CB_FORM_CONFIRM)
+        assert await db.get_participant(room.id, ALICE) is not None
+
+        # Похожий на код, но несуществующий — понятная ошибка, а не меню.
+        await harness.send(BOB, "ZZZZZZ")
+        assert "не найдена" in harness.outbox(BOB)
+
+        # Обычный текст кодом не считается и по-прежнему попадает в fallback.
+        await harness.send(BOB, "просто привет")
+        assert "Не понял" in harness.last(BOB)
+    finally:
+        await db.close()
+
+
+async def _fill_and_draw(
+    db: Database, room: Room, *, alice_santa: int, filler: int
+) -> dict[int, Participant]:
+    """Наполняет комнату тремя участниками и сохраняет жеребьёвку.
+
+    Расклад: alice_santa → Алиса → filler → alice_santa. Так у Алисы есть
+    заведомо известный Санта в каждой комнате.
+    """
+    for tg_id, name in (
+        (ALICE, "Алиса"),
+        (alice_santa, f"Санта {room.title}"),
+        (filler, f"Третий {room.title}"),
+    ):
+        await db.upsert_participant(room.id, tg_id, None, name, "ozon", f"ПВЗ {tg_id}")
+
+    people = {person.tg_id: person for person in await db.list_participants(room.id)}
+    pairs = [
+        (people[alice_santa].id, people[ALICE].id),
+        (people[ALICE].id, people[filler].id),
+        (people[filler].id, people[alice_santa].id),
+    ]
+    await db.save_assignments(room.id, pairs)
+    return people
+
+
+def test_reply_goes_to_room_of_message(tmp_path: Path) -> None:
+    """Ответ уходит Санте из комнаты сообщения, а не из «активной» комнаты."""
+    asyncio.run(_reply_goes_to_room_of_message(tmp_path))
+
+
+async def _reply_goes_to_room_of_message(tmp_path: Path) -> None:
+    db, harness = await _make_harness(tmp_path)
+    try:
+        room_a = await db.create_room(ORGANIZER, "Комната A", "Привет")
+        room_b = await db.create_room(ORGANIZER, "Комната B", "Привет")
+        people_a = await _fill_and_draw(db, room_a, alice_santa=300_001, filler=300_003)
+        people_b = await _fill_and_draw(db, room_b, alice_santa=300_002, filler=300_004)
+        santa_a = people_a[300_001]
+        santa_b = people_b[300_002]
+
+        # Алиса уже переключилась на комнату B...
+        await db.set_active_room(ALICE, room_b.id)
+
+        # ...но нажала кнопку под сообщением из комнаты A.
+        await harness.click(ALICE, f"{keyboards.CB_REPLY_SANTA_PREFIX}{room_a.id}")
+        await harness.send(ALICE, "Уточнение по комнате A")
+        await harness.click(ALICE, keyboards.CB_SEND_CONFIRM)
+
+        assert texts.REPLY_HEADER in harness.outbox(santa_a.tg_id), (
+            "ответ должен уйти Санте из комнаты A"
+        )
+        assert texts.REPLY_HEADER not in harness.outbox(santa_b.tg_id), (
+            "Санта из комнаты B не должен получить чужой ответ"
+        )
+
+        # Подделать room_id в кнопке бесполезно: доступ проверяется на сервере.
+        await harness.click(BOB, f"{keyboards.CB_REPLY_SANTA_PREFIX}{room_a.id}")
+        alerts = [call.text or "" for call in harness.sent_methods("AnswerCallbackQuery")]
+        assert any("не могу передать" in alert for alert in alerts)
+
+        # Старые кнопки без комнаты (из сообщений до обновления) продолжают
+        # работать по активной комнате.
+        await harness.click(ALICE, keyboards.CB_REPLY_SANTA_LEGACY)
+        assert texts.REPLY_PROMPT in harness.last(ALICE)
     finally:
         await db.close()

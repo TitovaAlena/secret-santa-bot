@@ -277,24 +277,33 @@ def _header(header_kind: str) -> str:
     return texts.REPLY_HEADER if header_kind == HEADER_REPLY else texts.ANON_HEADER
 
 
-def _reply_keyboard(header_kind: str) -> Any:
+def _reply_keyboard(header_kind: str, room_id: int) -> Any:
     # Санта → подопечный: у получателя есть кнопка «Ответить Санте».
     # Подопечный → Санта: у получателя есть кнопка «Написать ещё».
+    # Комната едет в callback_data — ответ вернётся в ту же игру.
     if header_kind == HEADER_REPLY:
-        return keyboards.reply_to_target_kb()
-    return keyboards.reply_to_santa_kb()
+        return keyboards.reply_to_target_kb(room_id)
+    return keyboards.reply_to_santa_kb(room_id)
 
 
 async def deliver_message(
-    bot: Bot, chat_id: int, draft: dict[str, Any], *, header_kind: str = HEADER_ANON
+    bot: Bot,
+    chat_id: int,
+    draft: dict[str, Any],
+    *,
+    room_id: int,
+    header_kind: str = HEADER_ANON,
 ) -> None:
     """Отправляет анонимное сообщение или ответ.
 
     Текст Санты уходит без подписи, а фото передаётся по file_id —
     Telegram сам отдаёт файл, скачивать и загружать его нам не нужно.
+
+    room_id нужен для кнопки ответа: она несёт комнату, иначе ответ у человека
+    с несколькими играми уйдёт не тому адресату.
     """
     header = _header(header_kind)
-    markup = _reply_keyboard(header_kind)
+    markup = _reply_keyboard(header_kind, room_id)
     kind = draft.get("kind")
 
     if kind == DRAFT_TEXT:

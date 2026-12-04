@@ -2,18 +2,28 @@
 
 from __future__ import annotations
 
+import re
+
 from aiogram import F, Router
-from aiogram.filters import Command, CommandObject, CommandStart
+from aiogram.filters import Command, CommandObject, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
 from santa import keyboards, texts, ui, validation
 from santa.config import Config
-from santa.db import Database
+from santa.db import CODE_ALPHABET, CODE_LENGTH, Database
 from santa.handlers import participant as participant_handlers
 from santa.states import NewRoom
 
 router = Router(name="common")
+
+#: Код комнаты можно не только открыть по ссылке, но и прислать текстом:
+#: «K7M2QX». Шаблон строгий (алфавит и длина кода из db.py), чтобы обычный
+#: текст вроде «привет» не принимался за код и попадал в fallback.
+ROOM_CODE_RE = re.compile(
+    rf"^\s*[{CODE_ALPHABET}]{{{CODE_LENGTH}}}\s*$",
+    re.IGNORECASE,
+)
 
 
 @router.message(CommandStart())
@@ -31,17 +41,46 @@ async def cmd_start(
     https://t.me/bot?start=ABC123. Код комнаты оказывается в command.args.
     """
     await state.clear()
-    tg_id = ui.user_id(message)
     code = (command.args or "").strip().upper()
 
     if not code:
         # /start без кода: если организаторов ещё нет — этот человек и есть
         # организатор (он первым запустил бота).
+        tg_id = ui.user_id(message)
         became_organizer = await ui.try_bootstrap_organizer(db, config, tg_id)
         header = texts.BECAME_ORGANIZER if became_organizer else texts.START_GREETING
         await ui.send_main_menu(message, db, config, header=header)
         return
 
+    await _enter_room_by_code(message, state, db, config, bot_username, code)
+
+
+@router.message(StateFilter(None), F.text.regexp(ROOM_CODE_RE))
+async def on_room_code_text(
+    message: Message, state: FSMContext, db: Database, config: Config, bot_username: str
+) -> None:
+    """Человек прислал код комнаты текстом — это то же, что «/start КОД».
+
+    Так работает обещание из текстов бота: «зайти в бота и отправить код
+    комнаты». Ловим код только вне диалогов (StateFilter(None)), чтобы не
+    перебивать анкету: если человек уже заполняет форму, его сообщение должно
+    дойти до формы.
+    """
+    await state.clear()
+    code = (message.text or "").strip().upper()
+    await _enter_room_by_code(message, state, db, config, bot_username, code)
+
+
+async def _enter_room_by_code(
+    message: Message,
+    state: FSMContext,
+    db: Database,
+    config: Config,
+    bot_username: str,
+    code: str,
+) -> None:
+    """Вход в комнату по коду: общий путь для ссылки и для кода текстом."""
+    tg_id = ui.user_id(message)
     room = await db.get_room_by_code(code)
     if room is None:
         await ui.reply(message, texts.ROOM_NOT_FOUND.format(code=texts.esc(code)))
@@ -59,7 +98,8 @@ async def cmd_start(
         await ui.send_main_menu(message, db, config)
         return
 
-    # Организатор открыл собственную ссылку: спросим, играет он или управляет.
+    # Организатор открыл собственную ссылку (или прислал код): спросим,
+    # играет он или управляет.
     if room.organizer_id == tg_id:
         await db.set_active_room(tg_id, room.id)
         await ui.reply(

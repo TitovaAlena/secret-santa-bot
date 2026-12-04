@@ -489,17 +489,59 @@ async def on_write(message: Message, state: FSMContext, db: Database, config: Co
     )
 
 
-@router.callback_query(F.data == keyboards.CB_REPLY_SANTA)
+def _room_id_from_callback(data: str | None, prefix: str) -> int | None:
+    """Достаёт id комнаты из callback_data вида «rply:s:12».
+
+    None — старая кнопка без комнаты или испорченные данные.
+    """
+    raw = (data or "").removeprefix(prefix)
+    return int(raw) if raw.isdigit() else None
+
+
+async def _reply_context(
+    db: Database, config: Config, tg_id: int, data: str | None, prefix: str
+) -> tuple[Room, Participant] | None:
+    """Комната и участие человека для ответной кнопки.
+
+    room_id приходит от клиента, поэтому проверяем на сервере, что человек
+    действительно связан с этой комнатой и зарегистрирован в ней. Ответ уйдёт
+    Санте из той игры, в которой пришло сообщение, даже если активную комнату
+    человек уже переключил.
+
+    Старые кнопки (без комнаты) работают как раньше — по активной комнате.
+    """
+    room_id = _room_id_from_callback(data, prefix)
+    if room_id is None:
+        return await _current_participation(db, config, tg_id)
+
+    if not await ui.can_access_room(db, tg_id, room_id):
+        return None
+
+    room = await db.get_room_by_id(room_id)
+    if room is None:
+        return None
+
+    participant = await db.get_participant(room.id, tg_id)
+    if participant is None:
+        return None
+
+    return room, participant
+
+
+@router.callback_query(F.data.startswith(keyboards.CB_REPLY_SANTA_PREFIX))
+@router.callback_query(F.data == keyboards.CB_REPLY_SANTA_LEGACY)
 async def on_reply_to_santa(
     callback: CallbackQuery, state: FSMContext, db: Database, config: Config
 ) -> None:
     """Подопечный отвечает своему Санте: имя Санты не раскрывается."""
-    participation = await _current_participation(db, config, callback.from_user.id)
-    if participation is None:
+    context = await _reply_context(
+        db, config, callback.from_user.id, callback.data, keyboards.CB_REPLY_SANTA_PREFIX
+    )
+    if context is None:
         await callback.answer(texts.NO_SANTA_YET, show_alert=True)
         return
 
-    room, participant = participation
+    room, participant = context
     if not room.is_drawn:
         await callback.answer(texts.NO_SANTA_YET, show_alert=True)
         return
@@ -523,17 +565,20 @@ async def on_reply_to_santa(
     )
 
 
-@router.callback_query(F.data == keyboards.CB_REPLY_TARGET)
+@router.callback_query(F.data.startswith(keyboards.CB_REPLY_TARGET_PREFIX))
+@router.callback_query(F.data == keyboards.CB_REPLY_TARGET_LEGACY)
 async def on_reply_to_target(
     callback: CallbackQuery, state: FSMContext, db: Database, config: Config
 ) -> None:
     """Санта отвечает ещё раз после сообщения от подопечного."""
-    participation = await _current_participation(db, config, callback.from_user.id)
-    if participation is None:
+    context = await _reply_context(
+        db, config, callback.from_user.id, callback.data, keyboards.CB_REPLY_TARGET_PREFIX
+    )
+    if context is None:
         await callback.answer(texts.NO_TARGET_YET, show_alert=True)
         return
 
-    room, participant = participation
+    room, participant = context
     if not room.is_drawn:
         await callback.answer(texts.NO_TARGET_YET, show_alert=True)
         return
@@ -620,7 +665,9 @@ async def on_send_confirm(
         return
 
     try:
-        await ui.deliver_message(bot, peer.tg_id, draft, header_kind=header_kind)
+        await ui.deliver_message(
+            bot, peer.tg_id, draft, room_id=int(room_id), header_kind=header_kind
+        )
     except TelegramForbiddenError:
         await state.clear()
         await callback.answer(texts.MESSAGE_DELIVERY_FAILED, show_alert=True)

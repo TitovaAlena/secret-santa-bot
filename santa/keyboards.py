@@ -66,8 +66,17 @@ CB_CSV = "csv:download"
 CB_SEND_CONFIRM = "send:confirm"
 CB_SEND_AGAIN = "send:again"
 CB_BC_CONFIRM = "bc:confirm"
-CB_REPLY_SANTA = "rply:s"
-CB_REPLY_TARGET = "rply:t"
+
+#: Ответные кнопки несут id комнаты: сообщение и ответ всегда про одну игру.
+#: Без него ответ уходил бы в «активную» комнату — а она у человека, который
+#: играет в нескольких играх, могла уже переключиться.
+CB_REPLY_SANTA_PREFIX = "rply:s:"
+CB_REPLY_TARGET_PREFIX = "rply:t:"
+
+#: Кнопки из сообщений, отправленных до этого обновления: без комнаты.
+#: Поддерживаем их, чтобы переписка в уже идущей игре не сломалась.
+CB_REPLY_SANTA_LEGACY = "rply:s"
+CB_REPLY_TARGET_LEGACY = "rply:t"
 
 #: Настройки комнаты, которые вводятся текстом: callback → поле в базе.
 SETTING_CALLBACKS = {
@@ -229,14 +238,18 @@ def send_preview_kb() -> InlineKeyboardMarkup:
     )
 
 
-def reply_to_santa_kb() -> InlineKeyboardMarkup:
-    """Кнопка под сообщением Санты: подопечный может ответить."""
-    return _inline([[(BTN_REPLY_SANTA, CB_REPLY_SANTA)]])
+def reply_to_santa_kb(room_id: int) -> InlineKeyboardMarkup:
+    """Кнопка под сообщением Санты: подопечный может ответить.
+
+    room_id едет в callback_data, чтобы ответ ушёл Санте именно из той комнаты,
+    в которой пришло сообщение (см. handlers/participant.py).
+    """
+    return _inline([[(BTN_REPLY_SANTA, f"{CB_REPLY_SANTA_PREFIX}{room_id}")]])
 
 
-def reply_to_target_kb() -> InlineKeyboardMarkup:
+def reply_to_target_kb(room_id: int) -> InlineKeyboardMarkup:
     """Кнопка под ответом подопечного: Санта может написать ещё."""
-    return _inline([[(BTN_REPLY_TARGET, CB_REPLY_TARGET)]])
+    return _inline([[(BTN_REPLY_TARGET, f"{CB_REPLY_TARGET_PREFIX}{room_id}")]])
 
 
 def broadcast_kb() -> InlineKeyboardMarkup:
